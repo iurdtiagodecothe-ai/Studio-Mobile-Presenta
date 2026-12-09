@@ -10,6 +10,12 @@ enum LiveState: Equatable {
     case failed(String)
 }
 
+enum SceneLayout: String, CaseIterable, Identifiable {
+    case single, pip
+    var id: String { rawValue }
+    var title: String { self == .single ? "Câmera única" : "Você no canto" }
+}
+
 enum LiveQuality: String, CaseIterable, Identifiable {
     case p720, p1080
     var id: String { rawValue }
@@ -33,13 +39,23 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
     var quality: LiveQuality = .p720
     var vertical: Bool = UIDevice.current.userInterfaceIdiom == .phone
 
-    @ObservationIgnored let mixer = MediaMixer()
+    var layout: SceneLayout = .single
+    var recording = false
+    var recElapsed: Double = 0
+    let dualSupported = AVCaptureMultiCamSession.isMultiCamSupported
+
+    @ObservationIgnored let mixer = MediaMixer(
+        captureSessionMode: AVCaptureMultiCamSession.isMultiCamSupported ? .multi : .single
+    )
+    @ObservationIgnored private let recorder = StreamRecorder()
+    @ObservationIgnored private var recTicker: Task<Void, Never>?
+    @ObservationIgnored @ScreenActor private var pipObject: VideoTrackScreenObject?
     @ObservationIgnored private var outputs: [Output] = []
     var warning: String?
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var prepared = false
 
-    var isBusy: Bool { state == .connecting || state == .live }
+    var isBusy: Bool { state == .connecting || state == .live || recording }
 
     nonisolated func connect(to view: MTHKView) {
         Task { await mixer.addOutput(view) }
@@ -72,6 +88,8 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
 
     func shutdown() async {
         await stop()
+        _ = await stopRecording()
+        if layout == .pip { await setLayout(.single) }
         await mixer.stopRunning()
         try? await mixer.attachAudio(nil)
         try? await mixer.attachVideo(nil)
@@ -90,6 +108,11 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
     }
 
     func applyOrientation() async {
+        await applyOrientationOnly()
+        if layout == .pip { await layoutPip() }
+    }
+
+    private func applyOrientationOnly() async {
         if vertical {
             await mixer.setVideoOrientation(.portrait)
             return
@@ -98,6 +121,111 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
         let interface = scene?.interfaceOrientation ?? .landscapeRight
         let orientation = DeviceUtil.videoOrientation(by: interface)
         await mixer.setVideoOrientation(interface.isLandscape ? (orientation ?? .landscapeRight) : .landscapeRight)
+    }
+
+    // MARK: Cena com duas câmeras
+
+    func setLayout(_ new: SceneLayout) async {
+        guard new != layout, !isBusy else { return }
+        if new == .pip {
+            guard dualSupported else { return }
+            layout = .pip
+            torchOn = false
+            let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            try? await mixer.attachVideo(back, track: 0) { unit in unit.preferredVideoStabilizationMode = .auto }
+            try? await mixer.attachVideo(front, track: 1) { unit in unit.isVideoMirrored = true }
+            var vs = await mixer.videoMixerSettings
+            vs.mode = .offscreen
+            vs.mainTrack = 0
+            await mixer.setVideoMixerSettings(vs)
+            await applyOrientationOnly()
+            await layoutPip()
+        } else {
+            layout = .single
+            let mixerRef = mixer
+            await Task { @ScreenActor in
+                if let obj = self.pipObject {
+                    await mixerRef.screen.removeChild(obj)
+                    self.pipObject = nil
+                }
+            }.value
+            var vs = await mixer.videoMixerSettings
+            vs.mode = .passthrough
+            vs.mainTrack = 0
+            await mixer.setVideoMixerSettings(vs)
+            try? await mixer.attachVideo(nil, track: 1)
+            position = .back
+            await attachCamera()
+            await applyOrientationOnly()
+        }
+    }
+
+    private func layoutPip() async {
+        let size = quality.size(vertical: vertical)
+        let pipSize = CGSize(width: size.width * 0.28, height: size.height * 0.28)
+        let mixerRef = mixer
+        await Task { @ScreenActor in
+            await mixerRef.screen.size = size
+            await mixerRef.screen.backgroundColor = UIColor.black.cgColor
+            if let obj = self.pipObject {
+                obj.size = pipSize
+                return
+            }
+            let obj = VideoTrackScreenObject()
+            obj.cornerRadius = 16
+            obj.track = 1
+            obj.videoGravity = .resizeAspectFill
+            obj.horizontalAlignment = .right
+            obj.verticalAlignment = .bottom
+            obj.layoutMargin = .init(top: 0, left: 0, bottom: 24, right: 24)
+            obj.size = pipSize
+            try? await mixerRef.screen.addChild(obj)
+            self.pipObject = obj
+        }.value
+    }
+
+    func swapCameras() async {
+        guard layout == .pip else { return }
+        var vs = await mixer.videoMixerSettings
+        let toFront = vs.mainTrack == 0
+        vs.mainTrack = toFront ? 1 : 0
+        await mixer.setVideoMixerSettings(vs)
+        await Task { @ScreenActor in
+            self.pipObject?.track = toFront ? 0 : 1
+        }.value
+    }
+
+    // MARK: Gravar a cena em arquivo
+
+    func startRecording() async {
+        guard !recording, state != .connecting else { return }
+        let url = URL.temporaryDirectory.appending(path: UUID().uuidString + ".mp4")
+        do {
+            try await recorder.startRecording(url)
+            await mixer.addOutput(recorder)
+            recording = true
+            recElapsed = 0
+            let began = Date()
+            recTicker = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    self?.recElapsed = Date().timeIntervalSince(began)
+                }
+            }
+        } catch {
+            warning = "Não foi possível gravar a cena."
+        }
+    }
+
+    func stopRecording() async -> URL? {
+        guard recording else { return nil }
+        recording = false
+        recTicker?.cancel()
+        recTicker = nil
+        let url = try? await recorder.stopRecording()
+        await mixer.removeOutput(recorder)
+        return url
     }
 
     // MARK: Controles

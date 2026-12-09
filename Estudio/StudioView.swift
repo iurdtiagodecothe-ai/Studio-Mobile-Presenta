@@ -231,6 +231,13 @@ struct StudioView: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(.red, in: Capsule())
+        } else if mode == .live, live.recording {
+            HStack(spacing: 6) {
+                Circle().fill(.white).frame(width: 8, height: 8)
+                Text("GRAVANDO \(timeText(live.recElapsed))").font(.caption.bold().monospacedDigit())
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(.red, in: Capsule())
         } else if mode == .live, live.state == .live {
             HStack(spacing: 6) {
                 Circle().fill(.white).frame(width: 8, height: 8)
@@ -314,9 +321,11 @@ struct StudioView: View {
     private var actionBar: some View {
         HStack {
             Button {
-                if mode == .record { camera.flip() } else { Task { await live.flipCamera() } }
+                if mode == .record { camera.flip() }
+                else if live.layout == .pip { Task { await live.swapCameras() } }
+                else { Task { await live.flipCamera() } }
             } label: {
-                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                Image(systemName: mode == .live && live.layout == .pip ? "arrow.left.arrow.right" : "arrow.triangle.2.circlepath.camera")
                     .font(.title3)
                     .frame(width: 48, height: 48)
                     .background(.black.opacity(0.45), in: Circle())
@@ -336,7 +345,10 @@ struct StudioView: View {
                     }
                 }
             } else {
-                liveButton
+                HStack(spacing: 12) {
+                    recordSceneButton
+                    liveButton
+                }
             }
 
             Group {
@@ -355,8 +367,32 @@ struct StudioView: View {
     }
 
     @ViewBuilder
+    private var recordSceneButton: some View {
+        Button {
+            if live.recording {
+                Task {
+                    if let url = await live.stopRecording() {
+                        onFinished(url)
+                        dismiss()
+                    }
+                }
+            } else {
+                Task { await live.startRecording() }
+            }
+        } label: {
+            ZStack {
+                Circle().stroke(.white, lineWidth: 3).frame(width: 52, height: 52)
+                RoundedRectangle(cornerRadius: live.recording ? 5 : 20)
+                    .fill(.red)
+                    .frame(width: live.recording ? 20 : 40, height: live.recording ? 20 : 40)
+            }
+        }
+        .disabled(live.state == .connecting)
+    }
+
+    @ViewBuilder
     private var liveButton: some View {
-        if live.isBusy {
+        if live.state == .live || live.state == .connecting {
             Button {
                 if live.state == .live { confirmStop = true } else { Task { await live.stop() } }
             } label: {
@@ -539,7 +575,27 @@ struct StudioView: View {
 
     private var liveCameraTab: some View {
         VStack(alignment: .leading, spacing: 18) {
-            section("Câmera") {
+            section("Cena") {
+                HStack(spacing: 8) {
+                    ForEach(SceneLayout.allCases) { l in
+                        chip(l.title, selected: live.layout == l) { Task { await live.setLayout(l) } }
+                    }
+                }
+                .disabled(live.isBusy || !live.dualSupported)
+                if !live.dualSupported {
+                    Text("Este aparelho não usa duas câmeras ao mesmo tempo.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if live.layout == .pip {
+                    Button {
+                        Task { await live.swapCameras() }
+                    } label: {
+                        Label("Trocar câmera grande e pequena", systemImage: "arrow.left.arrow.right")
+                            .font(.footnote)
+                    }
+                }
+            }
+            if live.layout == .single {
+              section("Câmera") {
                 HStack(spacing: 8) {
                     chip("Traseira", selected: live.position == .back) {
                         if live.position != .back { Task { await live.flipCamera() } }
@@ -551,6 +607,7 @@ struct StudioView: View {
                 if live.position == .back {
                     Toggle("Lanterna", isOn: Binding(get: { live.torchOn }, set: { v in Task { await live.setTorch(v) } }))
                 }
+              }
             }
             section("Formato") {
                 Picker("Formato", selection: Binding(
