@@ -9,6 +9,7 @@ struct RootView: View {
     @State private var showNew = false
     @State private var newName = ""
     @State private var newKind: ProjectKind = .video
+    @State private var showLive = false
     @State private var renameID: UUID?
     @State private var renameText = ""
     @State private var deleteID: UUID?
@@ -58,9 +59,16 @@ struct RootView: View {
                         newKind = .audio
                         showNew = true
                     }
+                    Divider()
+                    Button("Transmitir ao vivo", systemImage: "dot.radiowaves.left.and.right") {
+                        showLive = true
+                    }
                 } label: {
                     Label("Novo", systemImage: "plus")
                 }
+            }
+            .fullScreenCover(isPresented: $showLive) {
+                LiveView()
             }
             .navigationDestination(for: UUID.self) { id in
                 if store.project(id)?.isAudio == true {
