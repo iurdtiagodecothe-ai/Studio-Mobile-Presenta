@@ -95,6 +95,8 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
     var mode: CameraMode = .normal
     var fps = 30
     var note: String?
+    var micLevel: Float = 0
+    var micMuted = false
 
     @ObservationIgnored var onFinished: ((URL) -> Void)?
     @ObservationIgnored private let output = AVCaptureMovieFileOutput()
@@ -377,6 +379,22 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
         if torchAvailable { setTorch(p.torch) }
     }
 
+    // MARK: Microfone
+
+    func updateMeter() {
+        guard !micMuted, let channels = output.connection(with: .audio)?.audioChannels, !channels.isEmpty else {
+            if micLevel != 0 { micLevel = 0 }
+            return
+        }
+        let db = channels.map { $0.averagePowerLevel }.max() ?? -160
+        micLevel = max(0, min(1, (db + 60) / 60))
+    }
+
+    func setMicMuted(_ muted: Bool) {
+        micMuted = muted
+        output.connection(with: .audio)?.isEnabled = !muted
+    }
+
     // MARK: Gravação
 
     func toggleRecording() {
@@ -419,327 +437,5 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
                 self.onFinished?(outputFileURL)
             }
         }
-    }
-}
-
-// MARK: - Pré-visualização
-
-final class CameraPreviewView: UIView {
-    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-}
-
-struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
-    let controller: CameraController
-    var onTap: (_ devicePoint: CGPoint, _ layerPoint: CGPoint) -> Void
-
-    func makeUIView(context: Context) -> CameraPreviewView {
-        let v = CameraPreviewView()
-        v.backgroundColor = .black
-        v.previewLayer.session = session
-        v.previewLayer.videoGravity = .resizeAspectFill
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
-        v.addGestureRecognizer(tap)
-        context.coordinator.view = v
-        controller.previewLayer = v.previewLayer
-        return v
-    }
-
-    func updateUIView(_ v: CameraPreviewView, context: Context) {
-        context.coordinator.parent = self
-        controller.previewLayer = v.previewLayer
-        controller.refreshRotation()
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    final class Coordinator: NSObject {
-        var parent: CameraPreview
-        weak var view: CameraPreviewView?
-        init(_ parent: CameraPreview) { self.parent = parent }
-
-        @objc func tapped(_ g: UITapGestureRecognizer) {
-            guard let v = view else { return }
-            let p = g.location(in: v)
-            parent.onTap(v.previewLayer.captureDevicePointConverted(fromLayerPoint: p), p)
-        }
-    }
-}
-
-// MARK: - Tela da câmera
-
-struct CameraView: View {
-    var onFinished: (URL) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var camera = CameraController()
-    @State private var showGrid = false
-    @State private var focusPoint: CGPoint?
-    @State private var zoomAtPinchStart: CGFloat?
-    @State private var presetStore = CameraPresetStore()
-    @State private var showSavePreset = false
-    @State private var presetName = ""
-
-    static var isAvailable: Bool {
-        AVCaptureDevice.default(for: .video) != nil
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                topBar
-                ZStack {
-                    CameraPreview(session: camera.session, controller: camera) { devicePoint, layerPoint in
-                        camera.focus(at: devicePoint)
-                        focusPoint = layerPoint
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_200_000_000)
-                            focusPoint = nil
-                        }
-                    }
-                    if showGrid { gridOverlay }
-                    if let p = focusPoint {
-                        RoundedRectangle(cornerRadius: 4)
-                            .stroke(.yellow, lineWidth: 2)
-                            .frame(width: 70, height: 70)
-                            .position(p)
-                            .allowsHitTesting(false)
-                    }
-                    if let note = camera.note {
-                        VStack {
-                            Text(note)
-                                .font(.caption)
-                                .multilineTextAlignment(.center)
-                                .padding(8)
-                                .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                                .padding(10)
-                            Spacer()
-                        }
-                        .allowsHitTesting(false)
-                    }
-                    if camera.denied {
-                        Text("Permita a câmera em Ajustes → Apresenta Estúdio.")
-                            .multilineTextAlignment(.center)
-                            .padding()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .gesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            if zoomAtPinchStart == nil { zoomAtPinchStart = camera.zoom }
-                            camera.setZoom((zoomAtPinchStart ?? 1) * value.magnification)
-                        }
-                        .onEnded { _ in zoomAtPinchStart = nil }
-                )
-                bottomControls
-            }
-            .padding(.horizontal, 8)
-        }
-        .preferredColorScheme(.dark)
-        .alert("Salvar predefinição", isPresented: $showSavePreset) {
-            TextField("Nome", text: $presetName)
-            Button("Salvar") {
-                let clean = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                presetStore.add(camera.snapshot(named: clean.isEmpty ? "Minha câmera" : clean))
-            }
-            Button("Cancelar", role: .cancel) {}
-        } message: {
-            Text("Guarda lente, zoom, exposição, qualidade, taxa de quadros e modo.")
-        }
-        .task {
-            camera.onFinished = { url in
-                onFinished(url)
-                dismiss()
-            }
-            await camera.start()
-        }
-        .onDisappear { camera.stop() }
-    }
-
-    // MARK: Peças
-
-    private var topBar: some View {
-        HStack(spacing: 14) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark").font(.title3)
-            }
-            .disabled(camera.isRecording)
-            Spacer()
-            if camera.isRecording {
-                Text(timeText(camera.elapsed))
-                    .font(.headline.monospacedDigit())
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(.red, in: Capsule())
-            }
-            Spacer()
-            Button {
-                camera.setQuality4K(!camera.is4K)
-            } label: {
-                Text(camera.is4K ? "4K" : "HD").font(.subheadline.bold())
-            }
-            .disabled(camera.isRecording)
-            if camera.torchAvailable {
-                Button {
-                    camera.setTorch(!camera.torchOn)
-                } label: {
-                    Image(systemName: camera.torchOn ? "bolt.fill" : "bolt.slash").font(.title3)
-                }
-            }
-            Menu {
-                Picker("Taxa de quadros", selection: Binding(
-                    get: { camera.fps },
-                    set: { camera.setFrameRate($0) }
-                )) {
-                    Text("24 fps").tag(24)
-                    Text("30 fps").tag(30)
-                    Text("60 fps").tag(60)
-                }
-                Button("Efeitos do sistema (Retrato, Luz de estúdio)", systemImage: "person.crop.circle.badge.moon") {
-                    camera.showSystemEffects()
-                }
-            } label: {
-                Image(systemName: "slider.horizontal.3").font(.title3)
-            }
-            Menu {
-                ForEach(presetStore.presets) { p in
-                    Button(p.name, systemImage: "bookmark") { camera.apply(p) }
-                }
-                if !presetStore.presets.isEmpty {
-                    Menu("Excluir") {
-                        ForEach(presetStore.presets) { p in
-                            Button(p.name, role: .destructive) { presetStore.remove(p.id) }
-                        }
-                    }
-                }
-                Button("Salvar ajustes atuais…", systemImage: "plus") {
-                    presetName = ""
-                    showSavePreset = true
-                }
-            } label: {
-                Image(systemName: "bookmark").font(.title3)
-            }
-            Button {
-                showGrid.toggle()
-            } label: {
-                Image(systemName: showGrid ? "grid" : "square").font(.title3)
-            }
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 12)
-        .frame(height: 44)
-    }
-
-    private var bottomControls: some View {
-        VStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(CameraMode.allCases) { m in
-                        Button {
-                            camera.setMode(m)
-                        } label: {
-                            Label(m.title, systemImage: m.icon)
-                                .font(.footnote.bold())
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(
-                                    m == camera.mode ? Color.accentColor : Color.white.opacity(0.12),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-            }
-            HStack(spacing: 10) {
-                Image(systemName: "sun.max").foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.exposureBias) },
-                        set: { camera.setExposure(Float($0)) }
-                    ),
-                    in: -2...2
-                )
-                Text(String(format: "%+.1f", camera.exposureBias))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40)
-            }
-            HStack(spacing: 10) {
-                Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.zoom) },
-                        set: { camera.setZoom(CGFloat($0)) }
-                    ),
-                    in: 1...Double(max(camera.maxZoom, 1.01))
-                )
-                Text(String(format: "%.1f×", Double(camera.zoom)))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40)
-            }
-            HStack {
-                HStack(spacing: 8) {
-                    ForEach(camera.lenses) { lens in
-                        Button(lens.label) { camera.use(lens.device) }
-                            .font(.footnote.bold())
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(
-                                lens.id == camera.currentLensID ? Color.yellow.opacity(0.9) : Color.white.opacity(0.12),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(lens.id == camera.currentLensID ? .black : .white)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button {
-                    camera.toggleRecording()
-                } label: {
-                    ZStack {
-                        Circle().stroke(.white, lineWidth: 4).frame(width: 74, height: 74)
-                        RoundedRectangle(cornerRadius: camera.isRecording ? 8 : 30)
-                            .fill(.red)
-                            .frame(width: camera.isRecording ? 30 : 60, height: camera.isRecording ? 30 : 60)
-                    }
-                }
-
-                Button {
-                    camera.flip()
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title2)
-                }
-                .disabled(camera.isRecording)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            .foregroundStyle(.white)
-        }
-        .padding(.vertical, 10)
-    }
-
-    private var gridOverlay: some View {
-        GeometryReader { g in
-            Path { p in
-                for i in 1...2 {
-                    let x = g.size.width * CGFloat(i) / 3
-                    let y = g.size.height * CGFloat(i) / 3
-                    p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: g.size.height))
-                    p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: g.size.width, y: y))
-                }
-            }
-            .stroke(.white.opacity(0.35), lineWidth: 1)
-        }
-        .allowsHitTesting(false)
-    }
-
-    private func timeText(_ s: Double) -> String {
-        let t = Int(s)
-        return String(format: "%d:%02d", t / 60, t % 60)
     }
 }

@@ -71,7 +71,7 @@ struct EditorView: View {
             Task { await importPicked(items) }
         }
         .fullScreenCover(isPresented: $showCamera) {
-            CameraView { url in
+            StudioView(allowLive: false) { url in
                 Task {
                     await addMovie(from: url)
                     try? FileManager.default.removeItem(at: url)
@@ -180,7 +180,7 @@ struct EditorView: View {
                     Label("Fotos e vídeos", systemImage: "photo.on.rectangle")
                 }
                 .buttonStyle(.borderedProminent)
-                if CameraView.isAvailable {
+                if StudioView.isAvailable {
                     Button {
                         showCamera = true
                     } label: {

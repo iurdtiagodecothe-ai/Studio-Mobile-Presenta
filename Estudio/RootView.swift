@@ -9,7 +9,7 @@ struct RootView: View {
     @State private var showNew = false
     @State private var newName = ""
     @State private var newKind: ProjectKind = .video
-    @State private var showLive = false
+    @State private var showStudio = false
     @State private var renameID: UUID?
     @State private var renameText = ""
     @State private var deleteID: UUID?
@@ -60,15 +60,24 @@ struct RootView: View {
                         showNew = true
                     }
                     Divider()
-                    Button("Transmitir ao vivo", systemImage: "dot.radiowaves.left.and.right") {
-                        showLive = true
+                    Button("Estúdio: gravar ou ao vivo", systemImage: "camera.aperture") {
+                        showStudio = true
                     }
                 } label: {
                     Label("Novo", systemImage: "plus")
                 }
             }
-            .fullScreenCover(isPresented: $showLive) {
-                LiveView()
+            .fullScreenCover(isPresented: $showStudio) {
+                StudioView(allowLive: true) { url in
+                    let id = store.add(named: "Gravação")
+                    Task {
+                        if let file = Media.copyIn(url), let clip = await MediaImport.clip(forVideo: file) {
+                            store.mutate(id) { $0.clips.append(clip) }
+                            path.append(id)
+                        }
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
             }
             .navigationDestination(for: UUID.self) { id in
                 if store.project(id)?.isAudio == true {
