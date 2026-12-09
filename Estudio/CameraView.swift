@@ -439,3 +439,48 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
         }
     }
 }
+
+// MARK: - Pré-visualização
+
+final class CameraPreviewView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+}
+
+struct CameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
+    let controller: CameraController
+    var onTap: (_ devicePoint: CGPoint, _ layerPoint: CGPoint) -> Void
+
+    func makeUIView(context: Context) -> CameraPreviewView {
+        let v = CameraPreviewView()
+        v.backgroundColor = .black
+        v.previewLayer.session = session
+        v.previewLayer.videoGravity = .resizeAspectFill
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        v.addGestureRecognizer(tap)
+        context.coordinator.view = v
+        controller.previewLayer = v.previewLayer
+        return v
+    }
+
+    func updateUIView(_ v: CameraPreviewView, context: Context) {
+        context.coordinator.parent = self
+        controller.previewLayer = v.previewLayer
+        controller.refreshRotation()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject {
+        var parent: CameraPreview
+        weak var view: CameraPreviewView?
+        init(_ parent: CameraPreview) { self.parent = parent }
+
+        @objc func tapped(_ g: UITapGestureRecognizer) {
+            guard let v = view else { return }
+            let p = g.location(in: v)
+            parent.onTap(v.previewLayer.captureDevicePointConverted(fromLayerPoint: p), p)
+        }
+    }
+}
