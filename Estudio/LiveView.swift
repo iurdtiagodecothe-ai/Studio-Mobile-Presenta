@@ -5,9 +5,9 @@ import SwiftUI
 struct LiveView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var live = LiveController()
-    @State private var destination: LiveDestination = .youtube
-    @State private var server = ""
-    @State private var key = ""
+    @State private var enabled: Set<LiveDestination> = [.youtube]
+    @State private var servers: [LiveDestination: String] = [:]
+    @State private var keys: [LiveDestination: String] = [:]
     @State private var showKey = false
     @State private var confirmStop = false
 
@@ -20,7 +20,7 @@ struct LiveView: View {
             VStack(spacing: 0) {
                 topBar
                 Spacer()
-                if case .failed(let message) = live.state {
+                if let message = failureText {
                     Text(message)
                         .font(.footnote)
                         .padding(10)
@@ -39,11 +39,15 @@ struct LiveView: View {
         .onDisappear {
             Task { await live.shutdown() }
         }
-        .onChange(of: destination) { _, _ in loadSaved() }
         .alert("Encerrar a transmissão?", isPresented: $confirmStop) {
             Button("Encerrar", role: .destructive) { Task { await live.stop() } }
             Button("Continuar no ar", role: .cancel) {}
         }
+    }
+
+    private var failureText: String? {
+        if case .failed(let m) = live.state { return m }
+        return live.warning
     }
 
     // MARK: Barra de cima
@@ -135,38 +139,8 @@ struct LiveView: View {
 
     private var setupForm: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if LiveDestination.enabled.count > 1 {
-                Picker("Destino", selection: $destination) {
-                    ForEach(LiveDestination.enabled) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            } else {
-                Label(destination.title, systemImage: "dot.radiowaves.left.and.right").font(.headline)
-            }
-            Text(destination.help)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            TextField("Servidor", text: $server)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Group {
-                    if showKey {
-                        TextField("Chave de transmissão", text: $key)
-                    } else {
-                        SecureField("Chave de transmissão", text: $key)
-                    }
-                }
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
-                Button {
-                    showKey.toggle()
-                } label: {
-                    Image(systemName: showKey ? "eye.slash" : "eye")
-                }
+            ForEach(LiveDestination.enabled) { d in
+                destinationBox(d)
             }
 
             HStack {
@@ -187,7 +161,10 @@ struct LiveView: View {
 
             Button {
                 save()
-                Task { await live.start(server: server, key: key) }
+                let targets = LiveDestination.enabled.filter { enabled.contains($0) }.map {
+                    LiveController.Target(name: $0.title, server: servers[$0] ?? $0.defaultServer, key: keys[$0] ?? "")
+                }
+                Task { await live.start(targets) }
             } label: {
                 Label("Transmitir ao vivo", systemImage: "dot.radiowaves.left.and.right")
                     .font(.headline)
@@ -196,20 +173,68 @@ struct LiveView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.large)
-            .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(!canStart)
+        }
+    }
+
+    private var canStart: Bool {
+        let on = LiveDestination.enabled.filter { enabled.contains($0) }
+        return !on.isEmpty && on.allSatisfy { !(keys[$0] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    @ViewBuilder
+    private func destinationBox(_ d: LiveDestination) -> some View {
+        let isOn = enabled.contains(d)
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { enabled.contains(d) },
+                set: { if $0 { enabled.insert(d) } else { enabled.remove(d) } }
+            )) {
+                Label(d.title, systemImage: "dot.radiowaves.left.and.right").font(.headline)
+            }
+            if isOn {
+                Text(d.help).font(.caption).foregroundStyle(.secondary)
+                TextField("Servidor", text: Binding(get: { servers[d] ?? d.defaultServer }, set: { servers[d] = $0 }))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Group {
+                        if showKey {
+                            TextField("Chave de transmissão", text: Binding(get: { keys[d] ?? "" }, set: { keys[d] = $0 }))
+                        } else {
+                            SecureField("Chave de transmissão", text: Binding(get: { keys[d] ?? "" }, set: { keys[d] = $0 }))
+                        }
+                    }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    Button { showKey.toggle() } label: { Image(systemName: showKey ? "eye.slash" : "eye") }
+                }
+            }
         }
     }
 
     // MARK: Dados salvos
 
     private func loadSaved() {
-        server = UserDefaults.standard.string(forKey: destination.serverKey) ?? destination.defaultServer
-        key = SecretStore.get(destination.secretKey)
+        let ud = UserDefaults.standard
+        var on: Set<LiveDestination> = []
+        for d in LiveDestination.enabled {
+            servers[d] = ud.string(forKey: d.serverKey) ?? d.defaultServer
+            keys[d] = SecretStore.get(d.secretKey)
+            if ud.object(forKey: d.onKey) == nil ? d == .youtube : ud.bool(forKey: d.onKey) { on.insert(d) }
+        }
+        enabled = on
     }
 
     private func save() {
-        UserDefaults.standard.set(server, forKey: destination.serverKey)
-        SecretStore.set(key, for: destination.secretKey)
+        let ud = UserDefaults.standard
+        for d in LiveDestination.enabled {
+            ud.set(servers[d] ?? d.defaultServer, forKey: d.serverKey)
+            ud.set(enabled.contains(d), forKey: d.onKey)
+            SecretStore.set(keys[d] ?? "", for: d.secretKey)
+        }
     }
 
     private func timeText(_ s: Double) -> String {

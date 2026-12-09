@@ -40,7 +40,7 @@ enum LiveDestination: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     /// Destinos já disponíveis no app.
-    static let enabled: [LiveDestination] = [.youtube]
+    static let enabled: [LiveDestination] = [.youtube, .facebook]
 
     var title: String {
         switch self {
@@ -66,5 +66,6 @@ enum LiveDestination: String, CaseIterable, Identifiable {
     }
 
     var serverKey: String { "live.server.\(rawValue)" }
+    var onKey: String { "live.on.\(rawValue)" }
     var secretKey: String { "streamkey.\(rawValue)" }
 }
