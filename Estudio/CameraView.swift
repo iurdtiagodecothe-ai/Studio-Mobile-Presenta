@@ -103,6 +103,10 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
     @ObservationIgnored private var configured = false
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private let queue = DispatchQueue(label: "estudio.camera")
+    @ObservationIgnored weak var previewLayer: AVCaptureVideoPreviewLayer?
+    @ObservationIgnored private var rotation: AVCaptureDevice.RotationCoordinator?
+    @ObservationIgnored private var rotationObserver: NSKeyValueObservation?
+    @ObservationIgnored private var rotationDeviceID: String?
 
     // MARK: Início / fim
 
@@ -188,6 +192,33 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
         configure { $0.videoZoomFactor = 1 }
         configure { $0.setExposureTargetBias(0, completionHandler: nil) }
         setMode(mode)
+        refreshRotation()
+    }
+
+    /// Faz a imagem acompanhar a posição do aparelho (iPad deitado = imagem na horizontal).
+    func refreshRotation() {
+        guard let d = device, let layer = previewLayer else { return }
+        if rotationDeviceID != d.uniqueID || rotation == nil {
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: d, previewLayer: layer)
+            rotation = coordinator
+            rotationDeviceID = d.uniqueID
+            rotationObserver = coordinator.observe(
+                \.videoRotationAngleForHorizonLevelPreview,
+                options: [.initial, .new]
+            ) { [weak self] coord, _ in
+                let angle = coord.videoRotationAngleForHorizonLevelPreview
+                Task { @MainActor in self?.applyPreviewAngle(angle) }
+            }
+        }
+        if let angle = rotation?.videoRotationAngleForHorizonLevelPreview {
+            applyPreviewAngle(angle)
+        }
+    }
+
+    private func applyPreviewAngle(_ angle: CGFloat) {
+        if let c = previewLayer?.connection, c.isVideoRotationAngleSupported(angle) {
+            c.videoRotationAngle = angle
+        }
     }
 
     func flip() {
@@ -355,7 +386,8 @@ final class CameraController: NSObject, AVCaptureFileOutputRecordingDelegate {
         }
         let url = URL.temporaryDirectory.appending(path: UUID().uuidString + ".mov")
         if let c = output.connection(with: .video) {
-            if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+            let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+            if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
             if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = .auto }
             if c.isVideoMirroringSupported {
                 c.automaticallyAdjustsVideoMirroring = false
@@ -399,6 +431,7 @@ final class CameraPreviewView: UIView {
 
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let controller: CameraController
     var onTap: (_ devicePoint: CGPoint, _ layerPoint: CGPoint) -> Void
 
     func makeUIView(context: Context) -> CameraPreviewView {
@@ -409,14 +442,14 @@ struct CameraPreview: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
         v.addGestureRecognizer(tap)
         context.coordinator.view = v
+        controller.previewLayer = v.previewLayer
         return v
     }
 
     func updateUIView(_ v: CameraPreviewView, context: Context) {
         context.coordinator.parent = self
-        if let c = v.previewLayer.connection, c.isVideoRotationAngleSupported(90) {
-            c.videoRotationAngle = 90
-        }
+        controller.previewLayer = v.previewLayer
+        controller.refreshRotation()
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -459,7 +492,7 @@ struct CameraView: View {
             VStack(spacing: 0) {
                 topBar
                 ZStack {
-                    CameraPreview(session: camera.session) { devicePoint, layerPoint in
+                    CameraPreview(session: camera.session, controller: camera) { devicePoint, layerPoint in
                         camera.focus(at: devicePoint)
                         focusPoint = layerPoint
                         Task {
@@ -493,7 +526,7 @@ struct CameraView: View {
                             .padding()
                     }
                 }
-                .aspectRatio(9 / 16, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .gesture(
                     MagnifyGesture()
