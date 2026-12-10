@@ -603,6 +603,15 @@ struct StudioView: View {
                     }
                 }
             }
+            section("Título na tela") {
+                TextField("Ex.: Culto de domingo", text: Binding(
+                    get: { live.lowerThird },
+                    set: { v in Task { await live.setLowerThird(v) } }
+                ))
+                .textFieldStyle(.roundedBorder)
+                Text("O texto aparece na parte de baixo da imagem. Deixe vazio para tirar.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if live.layout == .single {
               section("Câmera") {
                 HStack(spacing: 8) {
@@ -707,6 +716,10 @@ struct StudioView: View {
             ForEach(LiveDestination.enabled) { d in
                 destinationBox(d)
             }
+            Toggle("Salvar uma cópia na galeria ao encerrar", isOn: Binding(
+                get: { live.saveCopy },
+                set: { live.saveCopy = $0 }
+            ))
             Text("Mantenha o app aberto na frente durante a transmissão.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -19,9 +19,35 @@ enum ExportError: LocalizedError {
     }
 }
 
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case vertical, square, horizontal
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .vertical: return "Vertical 9:16"
+        case .square: return "Quadrado 1:1"
+        case .horizontal: return "Horizontal 16:9"
+        }
+    }
+    var size: CGSize {
+        switch self {
+        case .vertical: return CGSize(width: 1080, height: 1920)
+        case .square: return CGSize(width: 1080, height: 1080)
+        case .horizontal: return CGSize(width: 1920, height: 1080)
+        }
+    }
+}
+
+enum ExportQuality: String, CaseIterable, Identifiable {
+    case high, small
+    var id: String { rawValue }
+    var title: String { self == .high ? "Alta" : "Arquivo menor" }
+    var preset: String { self == .high ? AVAssetExportPresetHighestQuality : AVAssetExportPresetMediumQuality }
+}
+
 @MainActor
 enum Compositor {
-    static let size = MediaImport.renderSize
+    static var size = MediaImport.renderSize
 
     private static func t(_ x: Double) -> CMTime {
         CMTime(seconds: x, preferredTimescale: 600)
@@ -29,7 +55,8 @@ enum Compositor {
 
     /// Monta a linha do tempo (vídeo + áudio). Com `forExport` também desenha as legendas.
     /// Os clipes alternam entre duas faixas, para poder se sobrepor nas transições.
-    static func build(_ project: Project, forExport: Bool) async throws -> BuiltVideo {
+    static func build(_ project: Project, forExport: Bool, format: ExportFormat = .vertical) async throws -> BuiltVideo {
+        size = format.size
         let items = project.timeline()
         guard !items.isEmpty else { throw ExportError.empty }
 
@@ -363,13 +390,18 @@ enum Compositor {
 
     // MARK: Exportar
 
-    static func export(_ project: Project, progress: @escaping @MainActor (Float) -> Void) async throws -> URL {
-        let built = try await build(project, forExport: true)
+    static func export(
+        _ project: Project,
+        format: ExportFormat = .vertical,
+        quality: ExportQuality = .high,
+        progress: @escaping @MainActor (Float) -> Void
+    ) async throws -> URL {
+        let built = try await build(project, forExport: true, format: format)
         let safe = project.name.filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }
         let out = URL.temporaryDirectory.appending(path: (safe.isEmpty ? "Video" : safe) + ".mp4")
         try? FileManager.default.removeItem(at: out)
 
-        guard let session = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPresetHighestQuality) else {
+        guard let session = AVAssetExportSession(asset: built.composition, presetName: quality.preset) else {
             throw ExportError.failed
         }
         session.outputURL = out

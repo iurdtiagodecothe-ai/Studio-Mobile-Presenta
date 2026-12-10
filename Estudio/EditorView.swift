@@ -31,6 +31,11 @@ struct EditorView: View {
     @State private var exportedURL: URL?
     @State private var exportError: String?
     @State private var savedToPhotos = false
+    @State private var exportFormat: ExportFormat = .vertical
+    @State private var exportQuality: ExportQuality = .high
+    @State private var autoBusy: String?
+    @State private var autoNote: String?
+    @State private var captionLocale = "pt-BR"
 
     private var project: Project? { store.project(projectID) }
 
@@ -204,6 +209,23 @@ struct EditorView: View {
                     }
                     .padding(.vertical, 4)
                 }
+                labeled("Modelos (aplicam a todos os clipes)") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(VideoTemplate.all) { t in
+                                Button {
+                                    store.mutate(project.id) { t.apply(to: &$0) }
+                                } label: {
+                                    Label(t.name, systemImage: t.icon)
+                                        .font(.footnote.weight(.semibold))
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .background(.white.opacity(0.1), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
                 if let clip = project.clips.first(where: { $0.id == selectedID }) {
                     clipInspector(project, clip)
                 } else {
@@ -273,6 +295,41 @@ struct EditorView: View {
                         CleanPicker(level: clip.cleanLevel ?? 0) { v in
                             store.mutateClip(pid, cid) { $0.cleanLevel = v }
                         }
+                    }
+                }
+            }
+
+            if !clip.isPhoto {
+                labeled("Edição automática") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await runAutoCaptions(project, clip) }
+                            } label: {
+                                Label("Legendas automáticas", systemImage: "captions.bubble")
+                            }
+                            Button {
+                                Task { await runCutSilence(project, clip) }
+                            } label: {
+                                Label("Cortar silêncios", systemImage: "scissors")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(autoBusy != nil)
+                        Picker("Idioma da fala", selection: $captionLocale) {
+                            Text("Português").tag("pt-BR")
+                            Text("English").tag("en-GB")
+                            Text("Español").tag("es-ES")
+                        }
+                        .pickerStyle(.segmented)
+                        if let autoBusy {
+                            HStack { ProgressView(); Text(autoBusy).font(.footnote) }
+                        }
+                        if let autoNote {
+                            Text(autoNote).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Text("Dividem o clipe em partes. Legendas funcionam melhor em clipes de até 1 minuto.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -386,6 +443,43 @@ struct EditorView: View {
         }
     }
 
+    private func replaceClip(_ project: Project, _ clip: Clip, with new: [Clip]) {
+        store.mutate(project.id) { p in
+            guard let i = p.clips.firstIndex(where: { $0.id == clip.id }) else { return }
+            p.clips.replaceSubrange(i...i, with: new)
+        }
+        selectedID = new.first?.id
+    }
+
+    private func runAutoCaptions(_ project: Project, _ clip: Clip) async {
+        autoNote = nil
+        autoBusy = "Ouvindo a fala…"
+        defer { autoBusy = nil }
+        do {
+            let phrases = try await AutoEdit.transcribe(clip, localeID: captionLocale)
+            let new = AutoEdit.clips(from: phrases, base: clip)
+            replaceClip(project, clip, with: new)
+            autoNote = "Criei \(new.count) legendas. Revise o texto de cada clipe."
+        } catch {
+            autoNote = (error as? LocalizedError)?.errorDescription ?? "Não foi possível criar as legendas."
+        }
+    }
+
+    private func runCutSilence(_ project: Project, _ clip: Clip) async {
+        autoNote = nil
+        autoBusy = "Procurando silêncios…"
+        defer { autoBusy = nil }
+        guard let ranges = await AutoEdit.voicedRanges(of: clip) else {
+            autoNote = "Não encontrei silêncios para cortar neste clipe."
+            return
+        }
+        let new = AutoEdit.clips(from: ranges, base: clip)
+        let before = clip.length
+        replaceClip(project, clip, with: new)
+        let after = new.reduce(0) { $0 + $1.length }
+        autoNote = String(format: "Tirei %.1f s de silêncio (%d trechos).", before - after, new.count)
+    }
+
     private func moveClip(_ project: Project, _ clip: Clip, by delta: Int) {
         store.mutate(project.id) { p in
             guard let i = p.clips.firstIndex(where: { $0.id == clip.id }) else { return }
@@ -396,10 +490,13 @@ struct EditorView: View {
     }
 
     private func deleteClip(_ project: Project, _ clip: Clip) {
-        Grading.purge(file: clip.file)
-        Cleaner.purge(file: clip.file)
-        Media.remove(clip.file)
-        Media.remove(clip.posterFile)
+        let shared = project.clips.contains { $0.id != clip.id && $0.file == clip.file }
+        if !shared {
+            Grading.purge(file: clip.file)
+            Cleaner.purge(file: clip.file)
+            Media.remove(clip.file)
+            Media.remove(clip.posterFile)
+        }
         selectedID = nil
         store.mutate(project.id) { $0.clips.removeAll { $0.id == clip.id } }
     }
@@ -508,7 +605,15 @@ struct EditorView: View {
     @ViewBuilder
     private func exportTab(_ project: Project) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Vídeo vertical 1080×1920 (MP4), pronto para Reels, Shorts e TikTok.")
+            Picker("Formato", selection: $exportFormat) {
+                ForEach(ExportFormat.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Picker("Qualidade", selection: $exportQuality) {
+                ForEach(ExportQuality.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Text("MP4 \(Int(exportFormat.size.width))×\(Int(exportFormat.size.height)). Vertical para Reels, Shorts e TikTok; quadrado e horizontal para Facebook, YouTube e telas.")
                 .foregroundStyle(.secondary)
             Text("Duração total: \(timeString(project.totalDuration))")
 
@@ -555,7 +660,7 @@ struct EditorView: View {
         savedToPhotos = false
         defer { exporting = false }
         do {
-            exportedURL = try await Compositor.export(project) { exportProgress = $0 }
+            exportedURL = try await Compositor.export(project, format: exportFormat, quality: exportQuality) { exportProgress = $0 }
         } catch {
             exportError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }

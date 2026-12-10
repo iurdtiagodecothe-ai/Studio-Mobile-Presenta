@@ -11,9 +11,15 @@ enum LiveState: Equatable {
 }
 
 enum SceneLayout: String, CaseIterable, Identifiable {
-    case single, pip
+    case single, pip, sideBySide
     var id: String { rawValue }
-    var title: String { self == .single ? "Câmera única" : "Você no canto" }
+    var title: String {
+        switch self {
+        case .single: return "Câmera única"
+        case .pip: return "Você no canto"
+        case .sideBySide: return "Lado a lado"
+        }
+    }
 }
 
 enum LiveQuality: String, CaseIterable, Identifiable {
@@ -49,7 +55,13 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
     )
     @ObservationIgnored private let recorder = StreamRecorder()
     @ObservationIgnored private var recTicker: Task<Void, Never>?
-    @ObservationIgnored @ScreenActor private var pipObject: VideoTrackScreenObject?
+    @ObservationIgnored @ScreenActor private var sceneObjects: [ScreenObject] = []
+    var swapped = false
+    var lowerThird = ""
+    var saveCopy = UserDefaults.standard.bool(forKey: "live.saveCopy") {
+        didSet { UserDefaults.standard.set(saveCopy, forKey: "live.saveCopy") }
+    }
+    @ObservationIgnored private var autoRecorded = false
     @ObservationIgnored private var outputs: [Output] = []
     var warning: String?
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -89,7 +101,7 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
     func shutdown() async {
         await stop()
         _ = await stopRecording()
-        if layout == .pip { await setLayout(.single) }
+        if layout != .single { await setLayout(.single) }
         await mixer.stopRunning()
         try? await mixer.attachAudio(nil)
         try? await mixer.attachVideo(nil)
@@ -109,7 +121,7 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
 
     func applyOrientation() async {
         await applyOrientationOnly()
-        if layout == .pip { await layoutPip() }
+        await applyScene()
     }
 
     private func applyOrientationOnly() async {
@@ -123,76 +135,125 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
         await mixer.setVideoOrientation(interface.isLandscape ? (orientation ?? .landscapeRight) : .landscapeRight)
     }
 
-    // MARK: Cena com duas câmeras
+    // MARK: Cenas (duas câmeras e título)
 
     func setLayout(_ new: SceneLayout) async {
         guard new != layout, !isBusy else { return }
-        if new == .pip {
+        if new != .single {
             guard dualSupported else { return }
-            layout = .pip
+            if layout == .single {
+                let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                try? await mixer.attachVideo(back, track: 0) { unit in unit.preferredVideoStabilizationMode = .auto }
+                try? await mixer.attachVideo(front, track: 1) { unit in unit.isVideoMirrored = true }
+            }
+            layout = new
             torchOn = false
-            let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-            let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            try? await mixer.attachVideo(back, track: 0) { unit in unit.preferredVideoStabilizationMode = .auto }
-            try? await mixer.attachVideo(front, track: 1) { unit in unit.isVideoMirrored = true }
-            var vs = await mixer.videoMixerSettings
-            vs.mode = .offscreen
-            vs.mainTrack = 0
-            await mixer.setVideoMixerSettings(vs)
-            await applyOrientationOnly()
-            await layoutPip()
         } else {
             layout = .single
-            let mixerRef = mixer
-            await Task { @ScreenActor in
-                if let obj = self.pipObject {
-                    await mixerRef.screen.removeChild(obj)
-                    self.pipObject = nil
-                }
-            }.value
-            var vs = await mixer.videoMixerSettings
-            vs.mode = .passthrough
-            vs.mainTrack = 0
-            await mixer.setVideoMixerSettings(vs)
+            swapped = false
             try? await mixer.attachVideo(nil, track: 1)
             position = .back
             await attachCamera()
-            await applyOrientationOnly()
         }
+        await applyOrientationOnly()
+        await applyScene()
     }
 
-    private func layoutPip() async {
-        let size = quality.size(vertical: vertical)
-        let pipSize = CGSize(width: size.width * 0.28, height: size.height * 0.28)
-        let mixerRef = mixer
-        await Task { @ScreenActor in
-            await mixerRef.screen.size = size
-            await mixerRef.screen.backgroundColor = UIColor.black.cgColor
-            if let obj = self.pipObject {
-                obj.size = pipSize
-                return
-            }
-            let obj = VideoTrackScreenObject()
-            obj.cornerRadius = 16
-            obj.track = 1
-            obj.videoGravity = .resizeAspectFill
-            obj.horizontalAlignment = .right
-            obj.verticalAlignment = .bottom
-            obj.layoutMargin = .init(top: 0, left: 0, bottom: 24, right: 24)
-            obj.size = pipSize
-            try? await mixerRef.screen.addChild(obj)
-            self.pipObject = obj
-        }.value
+    func setLowerThird(_ text: String) async {
+        lowerThird = text
+        await applyScene()
     }
 
     func swapCameras() async {
         guard layout == .pip else { return }
+        swapped.toggle()
+        await applyScene()
+    }
+
+    /// Redesenha tudo o que fica por cima da câmera (cena e título).
+    func applyScene() async {
+        let size = quality.size(vertical: vertical)
+        let title = lowerThird.trimmingCharacters(in: .whitespacesAndNewlines)
+        let layoutNow = layout
+        let swappedNow = swapped
+        let verticalNow = vertical
+        let needScreen = layoutNow != .single || !title.isEmpty
+
         var vs = await mixer.videoMixerSettings
-        let toFront = vs.mainTrack == 0
-        vs.mainTrack = toFront ? 1 : 0
+        vs.mode = needScreen ? .offscreen : .passthrough
+        vs.mainTrack = (layoutNow == .pip && swappedNow) ? 1 : 0
         await mixer.setVideoMixerSettings(vs)
+
+        let mixerRef = mixer
         await Task { @ScreenActor in
-            self.pipObject?.track = toFront ? 0 : 1
+            for o in self.sceneObjects { await mixerRef.screen.removeChild(o) }
+            self.sceneObjects = []
+            guard needScreen else { return }
+            await mixerRef.screen.size = size
+            await mixerRef.screen.backgroundColor = UIColor.black.cgColor
+            var objects: [ScreenObject] = []
+
+            func video(_ track: UInt8, _ s: CGSize) -> VideoTrackScreenObject {
+                let o = VideoTrackScreenObject()
+                o.track = track
+                o.videoGravity = .resizeAspectFill
+                o.size = s
+                return o
+            }
+
+            switch layoutNow {
+            case .pip:
+                let o = video(swappedNow ? 0 : 1, CGSize(width: size.width * 0.28, height: size.height * 0.28))
+                o.cornerRadius = 16
+                o.horizontalAlignment = .right
+                o.verticalAlignment = .bottom
+                o.layoutMargin = .init(top: 0, left: 0, bottom: 24, right: 24)
+                objects.append(o)
+            case .sideBySide:
+                if verticalNow {
+                    let half = CGSize(width: size.width, height: size.height / 2)
+                    let top = video(0, half)
+                    top.horizontalAlignment = .center
+                    top.verticalAlignment = .top
+                    let bottom = video(1, half)
+                    bottom.horizontalAlignment = .center
+                    bottom.verticalAlignment = .bottom
+                    objects += [top, bottom]
+                } else {
+                    let half = CGSize(width: size.width / 2, height: size.height)
+                    let left = video(0, half)
+                    left.horizontalAlignment = .left
+                    left.verticalAlignment = .center
+                    let right = video(1, half)
+                    right.horizontalAlignment = .right
+                    right.verticalAlignment = .center
+                    objects += [left, right]
+                }
+            case .single:
+                break
+            }
+
+            if !title.isEmpty {
+                let t = TextScreenObject()
+                t.string = title
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+                t.attributes = [
+                    .font: UIFont.boldSystemFont(ofSize: size.height > size.width ? 54 : 44),
+                    .foregroundColor: UIColor.white,
+                    .paragraphStyle: para,
+                    .strokeColor: UIColor.black,
+                    .strokeWidth: -4
+                ]
+                t.size = CGSize(width: size.width * 0.9, height: 300)
+                t.horizontalAlignment = .center
+                t.verticalAlignment = .bottom
+                t.layoutMargin = .init(top: 0, left: 0, bottom: size.height * 0.08, right: 0)
+                objects.append(t)
+            }
+            for o in objects { try? await mixerRef.screen.addChild(o) }
+            self.sceneObjects = objects
         }.value
     }
 
@@ -308,6 +369,10 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
         }
         state = .live
         startTicker()
+        if saveCopy && !recording {
+            await startRecording()
+            autoRecorded = recording
+        }
     }
 
     func stop() async {
@@ -315,10 +380,18 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
         ticker = nil
         let current = outputs
         outputs = []
+        warning = nil
         for o in current { await close(o) }
+        if autoRecorded {
+            autoRecorded = false
+            if let url = await stopRecording() {
+                let saved = await Compositor.saveToPhotos(url)
+                try? FileManager.default.removeItem(at: url)
+                warning = saved ? "Cópia da transmissão salva na galeria." : "Não foi possível salvar a cópia na galeria."
+            }
+        }
         if state == .live || state == .connecting { state = .idle }
         fps = 0
-        warning = nil
     }
 
     private func close(_ o: Output) async {

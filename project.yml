@@ -28,6 +28,7 @@ targets:
         CFBundleDisplayName: Apresenta Estúdio
         UILaunchScreen: {}
         NSMicrophoneUsageDescription: Para gravar a sua voz nos vídeos.
+        NSSpeechRecognitionUsageDescription: Usado para criar legendas automáticas a partir da fala dos seus vídeos.
         NSCameraUsageDescription: Para gravar vídeos dentro do app.
         NSPhotoLibraryAddUsageDescription: Para salvar os vídeos exportados nas Fotos.
         UIFileSharingEnabled: true
