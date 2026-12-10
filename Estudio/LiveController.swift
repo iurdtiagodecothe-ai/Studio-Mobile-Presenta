@@ -194,7 +194,7 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
             await mixerRef.screen.backgroundColor = UIColor.black.cgColor
             var objects: [ScreenObject] = []
 
-            func video(_ track: UInt8, _ s: CGSize) -> VideoTrackScreenObject {
+            @ScreenActor func video(_ track: UInt8, _ s: CGSize) -> VideoTrackScreenObject {
                 let o = VideoTrackScreenObject()
                 o.track = track
                 o.videoGravity = .resizeAspectFill
