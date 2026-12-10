@@ -224,10 +224,10 @@ final class LiveController: MTHKViewRepresentable.PreviewSource {
                     let half = CGSize(width: size.width / 2, height: size.height)
                     let left = video(0, half)
                     left.horizontalAlignment = .left
-                    left.verticalAlignment = .center
+                    left.verticalAlignment = .middle
                     let right = video(1, half)
                     right.horizontalAlignment = .right
-                    right.verticalAlignment = .center
+                    right.verticalAlignment = .middle
                     objects += [left, right]
                 }
             case .single:
