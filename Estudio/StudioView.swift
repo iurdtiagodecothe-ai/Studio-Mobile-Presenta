@@ -66,7 +66,10 @@ struct MicMeter: View {
 
 // MARK: - Estúdio (gravar e transmitir na mesma tela)
 
-enum StudioMode { case record, live }
+enum StudioMode: String, Identifiable {
+    case record, live
+    var id: String { rawValue }
+}
 enum StudioTab: CaseIterable, Identifiable {
     case camera, audio, extra
     var id: Self { self }
@@ -74,6 +77,7 @@ enum StudioTab: CaseIterable, Identifiable {
 
 struct StudioView: View {
     var allowLive: Bool = true
+    var initialMode: StudioMode = .record
     var onFinished: (URL) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -138,7 +142,12 @@ struct StudioView: View {
                 onFinished(url)
                 dismiss()
             }
-            await camera.start()
+            if initialMode == .live && allowLive {
+                mode = .live
+                await live.prepare()
+            } else {
+                await camera.start()
+            }
         }
         .onReceive(Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()) { _ in
             if mode == .record { camera.updateMeter() }
